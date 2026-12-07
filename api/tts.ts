@@ -14,10 +14,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   try {
     const { GoogleGenAI, Modality } = await import("@google/genai");
-    const ai = new GoogleGenAI({ apiKey });
+    // Gemini 3.8 TTS speech features are served only by the v1beta API.
+    const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
     const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash-preview-tts",
-      contents: [{ parts: [{ text: `Say clearly: ${text}` }] }],
+      model: "gemini-3.8-flash-lite-tts",
+      // Gemini 3.8 TTS reads input verbatim: send only the phrase, no spoken instructions.
+      contents: [{ parts: [{ text }] }],
       config: {
         responseModalities: [Modality.AUDIO],
         speechConfig: {
@@ -28,21 +30,37 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       },
     });
 
-    const audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    const audioData = inlineData?.data;
+    const mimeType = (inlineData?.mimeType || '').toLowerCase();
 
     if (!audioData) {
       throw new Error("No audio data returned from Gemini");
     }
 
-    const pcmBuffer = Buffer.from(audioData, 'base64');
-    const wavHeader = createWavHeader(pcmBuffer.length, 24000);
-    const wavBase64 = Buffer.concat([wavHeader, pcmBuffer]).toString('base64');
+    const audioBuffer = Buffer.from(audioData, 'base64');
 
-    return res.status(200).json({ audioData: wavBase64 });
+    // Gemini 3.8 TTS returns a complete WAV (RIFF/WAVE header) by default: pass it through unchanged.
+    if (isWav(audioBuffer)) {
+      return res.status(200).json({ audioData: audioBuffer.toString('base64') });
+    }
+
+    // Headerless 16-bit PCM (older TTS models): wrap it in a WAV header.
+    if (mimeType.startsWith('audio/l16') || mimeType.startsWith('audio/pcm')) {
+      const rate = Number(/rate=(\d+)/.exec(mimeType)?.[1]) || 24000;
+      const wavHeader = createWavHeader(audioBuffer.length, rate);
+      return res.status(200).json({ audioData: Buffer.concat([wavHeader, audioBuffer]).toString('base64') });
+    }
+
+    throw new Error(`Unsupported audio format from Gemini: ${mimeType || 'unknown'}`);
   } catch (error: any) {
     console.error("Gemini TTS Error:", error);
     return res.status(500).json({ error: error.message || "Failed to generate audio" });
   }
+}
+
+function isWav(buf: Buffer): boolean {
+  return buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE';
 }
 
 function createWavHeader(dataSize: number, sampleRate: number): Buffer {
